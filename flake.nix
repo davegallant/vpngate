@@ -22,7 +22,7 @@
         pkgs.buildGo126Module {
           name = "vpngate";
           src = ./.;
-          vendorHash = "sha256-i+FiEsaRK8Vkr4IUUBIS5/g2/Bde0OGLsTG58ykj5yA=";
+          vendorHash = "sha256-aKfX3tDgedaU7B3XxiKS0BE5H3aKjYWpLSwbPQFJjHw=";
           nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.makeWrapper ];
           env.CGO_ENABLED = 0;
           doCheck = false;
