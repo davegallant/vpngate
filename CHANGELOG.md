@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 - Security: replace the server-config block list with an allow-list. OpenVPN reads option names with a leading `--`, quotes, escapes or unusual whitespace, so a malicious server could get script directives past the old block list (e.g. `--up` with `--script-security 2`) and run commands as root. It could also overwrite files with `log`/`writepid`, or read local files and send them to itself with `auth-user-pass <file>`. Configs with NUL bytes, overlong lines (which can hide a closing `</ca>` from line-based checks), or unterminated blocks are rejected, and openvpn now always runs with `--script-security 1` after `--config`.
 - Security: authenticate the daemon's control socket with a random token stored in the root-only state file, and protect OpenVPN's management interface with a password file, so other local users can no longer stop the VPN or read its state. The control server now handles each client concurrently, with a timeout and a size limit.
