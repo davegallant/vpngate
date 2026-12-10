@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1
+
+- Fix fetching the server list failing with `bare " in non-quoted-field` when a server's operator message contains unescaped quotes.
+
 ## 0.9.0
 
 - Security: replace the server-config block list with an allow-list. OpenVPN reads option names with a leading `--`, quotes, escapes or unusual whitespace, so a malicious server could get script directives past the old block list (e.g. `--up` with `--script-security 2`) and run commands as root. It could also overwrite files with `log`/`writepid`, or read local files and send them to itself with `auth-user-pass <file>`. Configs with NUL bytes, overlong lines (which can hide a closing `</ca>` from line-based checks), or unterminated blocks are rejected, and openvpn now always runs with `--script-security 1` after `--config`.
