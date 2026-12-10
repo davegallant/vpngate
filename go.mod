@@ -1,6 +1,6 @@
 module github.com/davegallant/vpngate
 
-go 1.26.1
+go 1.27.5
 
 require (
 	github.com/charmbracelet/huh v1.0.1
