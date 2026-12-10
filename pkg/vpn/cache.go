@@ -2,8 +2,8 @@ package vpn
 
 import (
 	"encoding/json"
-	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"time"
 
@@ -12,60 +12,52 @@ import (
 
 const serverCachefile = "servers.json"
 
-// CacheDir returns the directory used for vpngate cache files.
+// CacheDir returns the directory used for vpngate cache files,
+// ~/.vpngate/cache. Running as root, it uses root's home directory from
+// the account database rather than $HOME: sudo can keep the invoking
+// user's $HOME, and root's openvpn shouldn't run configs from a cache
+// that user, or anything running as them, can rewrite.
 func CacheDir() (string, error) {
 	homeDir, err := os.UserHomeDir()
+	if os.Geteuid() == 0 {
+		if u, uerr := user.Current(); uerr == nil && u.HomeDir != "" {
+			homeDir, err = u.HomeDir, nil
+		}
+	}
 	if err != nil {
 		return "", err
 	}
-	cacheDir := filepath.Join(homeDir, ".vpngate", "cache")
-	return cacheDir, nil
+	return filepath.Join(homeDir, ".vpngate", "cache"), nil
 }
 
-func getCacheDir() (string, error) {
-	return CacheDir()
-}
-
-func createCacheDir() error {
-	cacheDir, err := getCacheDir()
+func cacheFilePath() (string, error) {
+	cacheDir, err := CacheDir()
 	if err != nil {
-		return err
+		return "", err
 	}
-	return os.MkdirAll(cacheDir, 0o700)
+	return filepath.Join(cacheDir, serverCachefile), nil
 }
 
 func getVpnListCache() (*[]Server, error) {
-	cacheDir, err := getCacheDir()
+	cacheFile, err := cacheFilePath()
 	if err != nil {
 		return nil, err
 	}
-	cacheFile := filepath.Join(cacheDir, serverCachefile)
-	serversFile, err := os.Open(cacheFile)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = serversFile.Close()
-	}()
-
-	byteValue, err := io.ReadAll(serversFile)
+	data, err := os.ReadFile(cacheFile)
 	if err != nil {
 		return nil, err
 	}
 
 	var servers []Server
-
-	err = json.Unmarshal(byteValue, &servers)
-	if err != nil {
+	if err := json.Unmarshal(data, &servers); err != nil {
 		return nil, err
 	}
-
 	return &servers, nil
 }
 
 // ClearCache removes cached vpngate data.
 func ClearCache() error {
-	cacheDir, err := getCacheDir()
+	cacheDir, err := CacheDir()
 	if err != nil {
 		return err
 	}
@@ -73,35 +65,29 @@ func ClearCache() error {
 }
 
 func writeVpnListToCache(servers []Server) error {
-	if err := createCacheDir(); err != nil {
-		return err
-	}
-
-	f, err := json.MarshalIndent(servers, "", " ")
+	cacheFile, err := cacheFilePath()
 	if err != nil {
 		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(cacheFile), 0o700); err != nil {
+		return err
+	}
 
-	cacheDir, err := getCacheDir()
+	data, err := json.Marshal(servers)
 	if err != nil {
 		return err
 	}
-	cacheFile := filepath.Join(cacheDir, serverCachefile)
-
-	return util.WriteFileAtomic(cacheFile, f, 0o644)
+	return util.WriteFileAtomic(cacheFile, data, 0o600)
 }
 
 func vpnListCacheIsExpired() bool {
-	cacheDir, err := getCacheDir()
+	cacheFile, err := cacheFilePath()
 	if err != nil {
 		return true
 	}
-	file, err := os.Stat(filepath.Join(cacheDir, serverCachefile))
+	info, err := os.Stat(cacheFile)
 	if err != nil {
 		return true
 	}
-
-	lastModified := file.ModTime()
-
-	return time.Since(lastModified) > 24*time.Hour
+	return time.Since(info.ModTime()) > 24*time.Hour
 }

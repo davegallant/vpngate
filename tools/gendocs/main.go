@@ -1,16 +1,17 @@
 // Command gendocs regenerates docs/cli/ from vpngate's actual cobra command
 // tree (Use/Short/Long/flags), via cobra's own doc.GenMarkdownTree — a
 // mechanical flag/usage reference, not a replacement for README.md's
-// narrative sections. Run via `make docs`; not part of the shipped vpngate
-// binary, so it lives outside cmd/vpngate.
+// narrative sections. Run via `just docs`; not part of the shipped vpngate
+// binary, so it lives under tools/.
 package main
 
 import (
 	"log"
 	"os"
 
-	"github.com/davegallant/vpngate/cmd"
 	"github.com/spf13/cobra/doc"
+
+	"github.com/davegallant/vpngate/cmd"
 )
 
 func main() {

@@ -35,15 +35,18 @@ cmd/
   root.go            Root cobra command + Execute() + RootCmd();
                    version is a var injected via ldflags (see justfile)
   connect.go         "connect" subcommand: interactive server selection,
-                   foreground connect/reconnect loop, daemon launcher
+                   shared connect/reconnect loop, daemon launcher (hands
+                   the daemon a launch plan via launch.json)
   daemon_supervisor.go  Re-exec'd background supervisor: openvpn lifecycle,
-                   management interface, reconnect loop, control socket
+                   management interface, control socket
   disconnect.go      "disconnect" subcommand (control socket, kill fallback)
-  status.go          "status" subcommand (control socket snapshot)
+  status.go          "status" subcommand (control socket snapshot); shared
+                   loadDaemonState helper
   logs.go            "logs" subcommand (tail -f of the daemon log)
   list.go            "list" subcommand (table/json/csv display)
   cache.go           "cache" subcommand (clear/path)
-  filters.go         Shared server filtering (country/score/ping) and sorting
+  filters.go         Shared list flags, server filtering (country/score/ping)
+                   and sorting
 tools/
   gendocs/main.go    Standalone doc generator (writes docs/cli/*.md)
 docs/
@@ -51,21 +54,23 @@ docs/
   superpowers/       Design docs
 pkg/
   vpn/
-    list.go          Server struct, GetList(), CSV parsing, HTTP client
+    list.go          Server struct, GetListWithOptions(), CSV parsing,
+                   HTTP client
     client.go        Connect()/ConnectDetached() - invokes openvpn binary;
-                   SanitizeConfig() strips script/plugin directives from
-                   volunteer-server configs before use
+                   Server.OpenVPNConfig() decodes a config and runs it
+                   through SanitizeConfig()'s directive allow-list
     cache.go         File-based JSON cache (~/.vpngate/cache/)
   daemon/
-    dir.go           Daemon dir/state/config/log path resolution
-    pid.go           Supervisor PID file (startup liveness marker)
-    state.go         state.json save/load (includes openvpn PID)
-    control.go       Loopback control protocol (STATUS/STOP)
-    management.go    OpenVPN management-interface client
-    process_unix.go / process_windows.go  IsAlive, DetachAttr, base dir
-  exec/run.go        Generic command executor with logging
+    dir.go           Daemon dir/file paths; EnsureDir() (private dir check)
+    state.go         state.json save/load (PIDs, control address + token)
+    control.go       Token-authenticated loopback control protocol
+                   (STATUS/STOP)
+    management.go    Password-protected OpenVPN management-interface client
+    process_unix.go / process_windows.go  IsAlive, Terminate, DetachAttr,
+                   base dir, private dir creation (ACL on Windows)
   util/
-    retry.go         Retry utility function
+    retry.go         Retry, plus Permanent() for errors not worth retrying
+    poll.go          Poll-until-done helper used by the wait loops
     backoff.go       Jittered exponential backoff for reconnect loops
     file.go          Atomic file writes (temp file + rename)
 test_data/
@@ -150,7 +155,8 @@ defer func() { _ = resp.Body.Close() }()
 Uses `github.com/rs/zerolog` with `ConsoleWriter` to stderr (configured in `main.go`).
 Levels: `Fatal` (unrecoverable CLI errors), `Error` (retryable/command failures),
 `Warn` (non-critical), `Info` (status), `Debug` (detailed output).
-Pattern: `log.Fatal().Msg(err.Error())` or `log.Info().Msgf("format %s", val)`.
+Pattern: `log.Info().Msgf("format %s", val)`; errors are returned, not logged
+fatally (see Error Handling).
 
 ### CLI Flags
 
@@ -158,6 +164,16 @@ Flags are registered in `init()` functions using `cobra` `Flags()` methods.
 Flag variables are package-level `var` declarations in `cmd/`. Some flag vars
 (`flagProxy`, `flagSocks5Proxy`) are shared across command files within the `cmd`
 package. Argument validation uses cobra validators (`cobra.RangeArgs`, `cobra.NoArgs`).
+
+### Server configs are untrusted
+
+VPNGate configs come from volunteer-run servers and openvpn runs as root.
+Every config goes through `Server.OpenVPNConfig()`, whose allow-list
+(`allowedDirectives` in `pkg/vpn/client.go`) comments out everything else,
+and openvpn always gets `--script-security 1` after `--config`. Add a
+directive to the allow-list only once you've checked it can't run a program,
+read or write a file, or detach openvpn; `TestSanitizeConfigFixture` checks
+that real VPNGate configs still pass untouched.
 
 ### Testing
 
@@ -176,7 +192,7 @@ Key dependencies (see `go.mod`):
 - `github.com/spf13/cobra` - CLI framework
 - `github.com/rs/zerolog` - Structured logging
 - `github.com/stretchr/testify` - Test assertions
-- `github.com/AlecAivazis/survey/v2` - Interactive prompts
+- `github.com/charmbracelet/huh` - Interactive server picker
 - `github.com/jszwec/csvutil` - CSV parsing
 - `github.com/olekukonko/tablewriter` - Table output
 - `golang.org/x/net` - SOCKS5 proxy support
@@ -193,4 +209,5 @@ GitHub Actions workflows in `.github/workflows/`:
 - `golangci-lint.yml` - Lint + test on push/PR
 - `release.yml` - GoReleaser on tag push (cross-compiles for linux/darwin/windows)
 - `update-vendor-hash.yml` - Auto-updates Nix flake vendorHash
-- `update-docs.yml` - Auto-updates docs/cli/ CLI reference
+- `update-docs.yml` - Auto-updates docs/cli/ CLI reference (push to main only:
+  it runs repo code with a write token)

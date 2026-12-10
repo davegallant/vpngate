@@ -1,13 +1,17 @@
 package cmd
 
 import (
+	"cmp"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/spf13/cobra"
 
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
@@ -19,14 +23,35 @@ const (
 )
 
 var (
-	flagCountry  string
-	flagMaxPing  int
-	flagMinScore int
-	flagSort     string
-	flagOutput   string
-	flagRefresh  bool
-	flagNoCache  bool
+	flagProxy       string
+	flagSocks5Proxy string
+	flagCountry     string
+	flagMaxPing     int
+	flagMinScore    int
+	flagSort        string
+	flagOutput      string
+	flagRefresh     bool
+	flagNoCache     bool
 )
+
+// addServerListFlags registers the flags shared by commands that fetch
+// and filter the server list; verb completes "refresh the vpn server list
+// cache before ...".
+func addServerListFlags(cmd *cobra.Command, verb string) {
+	fs := cmd.Flags()
+	fs.StringVarP(&flagProxy, "proxy", "p", "", "provide a http/https proxy server to make requests through (i.e. http://127.0.0.1:8080)")
+	fs.StringVarP(&flagSocks5Proxy, "socks5", "s", "", "provide a socks5 proxy server to make requests through (i.e. 127.0.0.1:1080)")
+	fs.StringVar(&flagCountry, "country", "", "filter by country name or country code (i.e. Japan or jp)")
+	fs.IntVar(&flagMaxPing, "max-ping", 0, "filter out servers with ping higher than this value")
+	fs.IntVar(&flagMinScore, "min-score", 0, "filter out servers with score lower than this value")
+	fs.BoolVar(&flagRefresh, "refresh", false, "refresh the vpn server list cache before "+verb)
+	fs.BoolVar(&flagNoCache, "no-cache", false, "do not read from or write to the vpn server list cache")
+}
+
+// getServerList fetches the server list with the shared list flags.
+func getServerList() (*[]vpn.Server, error) {
+	return vpn.GetListWithOptions(flagProxy, flagSocks5Proxy, vpn.ListOptions{Refresh: flagRefresh, NoCache: flagNoCache})
+}
 
 func filterServers(servers *[]vpn.Server) *[]vpn.Server {
 	filtered := make([]vpn.Server, 0, len(*servers))
@@ -49,63 +74,48 @@ func filterServers(servers *[]vpn.Server) *[]vpn.Server {
 	if country := strings.ToLower(flagCountry); country != "" {
 		// Prefer exact matches on the country code or full name:
 		// substring matching makes "--country us" match "russia".
-		if exact := filterByCountryExact(filtered, country); len(exact) > 0 {
-			return &exact
+		matched := filterByCountry(filtered, func(s vpn.Server) bool {
+			return strings.ToLower(s.CountryShort) == country || strings.ToLower(s.CountryLong) == country
+		})
+		if len(matched) == 0 {
+			matched = filterByCountry(filtered, func(s vpn.Server) bool {
+				return strings.Contains(strings.ToLower(s.CountryLong), country)
+			})
 		}
-		sub := filterByCountrySubstring(filtered, country)
-		return &sub
+		return &matched
 	}
 
 	return &filtered
 }
 
-func filterByCountryExact(servers []vpn.Server, country string) []vpn.Server {
+func filterByCountry(servers []vpn.Server, match func(vpn.Server) bool) []vpn.Server {
 	matched := make([]vpn.Server, 0)
 	for _, server := range servers {
-		if strings.ToLower(server.CountryShort) == country || strings.ToLower(server.CountryLong) == country {
+		if match(server) {
 			matched = append(matched, server)
 		}
 	}
 	return matched
 }
 
-func filterByCountrySubstring(servers []vpn.Server, country string) []vpn.Server {
-	matched := make([]vpn.Server, 0)
-	for _, server := range servers {
-		if strings.Contains(strings.ToLower(server.CountryLong), country) {
-			matched = append(matched, server)
-		}
-	}
-	return matched
+// serverSorts holds the --sort keys (besides none) and their orderings.
+var serverSorts = map[string]func(a, b vpn.Server) int{
+	"score":    func(a, b vpn.Server) int { return cmp.Compare(b.Score, a.Score) },
+	"ping":     func(a, b vpn.Server) int { return cmp.Compare(pingSortValue(a.Ping), pingSortValue(b.Ping)) },
+	"country":  func(a, b vpn.Server) int { return strings.Compare(a.CountryLong, b.CountryLong) },
+	"hostname": func(a, b vpn.Server) int { return strings.Compare(a.HostName, b.HostName) },
 }
 
 func sortServers(servers *[]vpn.Server) {
-	switch strings.ToLower(flagSort) {
-	case "", "none":
-		return
-	case "score":
-		sort.SliceStable(*servers, func(i, j int) bool {
-			return (*servers)[i].Score > (*servers)[j].Score
-		})
-	case "ping":
-		sort.SliceStable(*servers, func(i, j int) bool {
-			return pingSortValue((*servers)[i].Ping) < pingSortValue((*servers)[j].Ping)
-		})
-	case "country":
-		sort.SliceStable(*servers, func(i, j int) bool {
-			return (*servers)[i].CountryLong < (*servers)[j].CountryLong
-		})
-	case "hostname":
-		sort.SliceStable(*servers, func(i, j int) bool {
-			return (*servers)[i].HostName < (*servers)[j].HostName
-		})
+	if compare, ok := serverSorts[strings.ToLower(flagSort)]; ok {
+		slices.SortStableFunc(*servers, compare)
 	}
 }
 
 func pingSortValue(ping string) int {
 	value, err := strconv.Atoi(ping)
 	if err != nil {
-		return int(^uint(0) >> 1)
+		return math.MaxInt
 	}
 	return value
 }
@@ -134,12 +144,11 @@ func writeServersCSV(servers *[]vpn.Server) error {
 }
 
 func validateSortFlag() error {
-	switch strings.ToLower(flagSort) {
-	case "", "none", "score", "ping", "country", "hostname":
+	sortKey := strings.ToLower(flagSort)
+	if _, ok := serverSorts[sortKey]; ok || sortKey == "" || sortKey == "none" {
 		return nil
-	default:
-		return fmt.Errorf("invalid sort %q: must be one of none, score, ping, country, hostname", flagSort)
 	}
+	return fmt.Errorf("invalid sort %q: must be one of none, score, ping, country, hostname", flagSort)
 }
 
 func validateOutputFlag() error {

@@ -22,12 +22,6 @@ var rootCmd = &cobra.Command{
 	// is silenced to avoid duplicating it.
 	SilenceErrors: true,
 	SilenceUsage:  true,
-	Run: func(cmd *cobra.Command, args []string) {
-		if len(args) == 0 {
-			_ = cmd.Help()
-			os.Exit(0)
-		}
-	},
 }
 
 func Execute() {

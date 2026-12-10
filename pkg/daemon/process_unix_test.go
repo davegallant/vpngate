@@ -5,6 +5,7 @@ package daemon
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -37,4 +38,29 @@ func TestDetachAttrNotNil(t *testing.T) {
 func TestDirIsFixedNotPerUserTemp(t *testing.T) {
 	t.Setenv("TMPDIR", "/some/other/per-user/temp/dir")
 	assert.True(t, strings.HasPrefix(Dir(), "/var/run/vpngate"), "Dir() = %q, want prefix /var/run/vpngate", Dir())
+}
+
+// TestEnsureDirRejectsSharedDir refuses a directory others can access.
+func TestEnsureDirRejectsSharedDir(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv(DirEnvVar, base)
+	assert.NoError(t, EnsureDir())
+
+	assert.NoError(t, os.Chmod(Dir(), 0o777))
+	assert.ErrorContains(t, EnsureDir(), "refusing")
+
+	// A symlink to a private directory isn't accepted either.
+	assert.NoError(t, os.Remove(Dir()))
+	target := filepath.Join(base, "elsewhere")
+	assert.NoError(t, os.Mkdir(target, 0o700))
+	assert.NoError(t, os.Symlink(target, Dir()))
+	assert.ErrorContains(t, EnsureDir(), "refusing")
+}
+
+// TestTerminate stops a process with SIGTERM.
+func TestTerminate(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	assert.NoError(t, cmd.Start())
+	assert.NoError(t, Terminate(cmd.Process.Pid))
+	assert.Error(t, cmd.Wait())
 }

@@ -2,8 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -19,48 +17,36 @@ var disconnectCmd = &cobra.Command{
 	Short: "Disconnect a background vpn connection started with 'connect -d'",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		state, err := daemon.Load()
-		if err != nil {
-			if os.IsNotExist(err) {
-				fmt.Println("Not connected.")
-				return nil
-			}
-			// daemon state is root-owned (openvpn itself requires root),
-			// so a non-root invocation hits a permission error here
-			// rather than "not exist" — report it plainly instead of a
-			// raw "permission denied" error.
-			if os.IsPermission(err) {
-				fmt.Println("Not connected, or insufficient permissions to check (try with sudo).")
-				return nil
-			}
+		state, ok, err := loadDaemonState()
+		if !ok {
 			return err
 		}
 
-		if !daemon.IsAlive(state.PID) {
-			_ = daemon.Remove()
+		supervisorAlive := daemon.IsAlive(state.PID)
+		if supervisorAlive {
+			if err := daemon.SendStop(state.ControlAddr, state.Token, controlTimeout); err == nil {
+				fmt.Println("Disconnected.")
+				return nil
+			}
+			// Control socket unreachable: signal the supervisor directly
+			// (it stops openvpn on SIGTERM).
+			_ = daemon.Terminate(state.PID)
+		}
+
+		// openvpn runs detached from the supervisor, so a crashed or
+		// wedged supervisor can leave the tunnel up behind it: stop that
+		// too instead of reporting "Disconnected" prematurely.
+		openvpnAlive := state.OpenVPNPID > 0 && daemon.IsAlive(state.OpenVPNPID)
+		if openvpnAlive {
+			_ = daemon.Terminate(state.OpenVPNPID)
+		}
+		_ = daemon.Remove()
+
+		if supervisorAlive || openvpnAlive {
+			fmt.Println("Disconnected.")
+		} else {
 			fmt.Println("Not connected.")
-			return nil
 		}
-
-		if err := daemon.SendStop(state.ControlAddr, 5*time.Second); err != nil {
-			// Control socket unreachable (e.g. the supervisor crashed):
-			// fall back to killing it directly and cleaning up ourselves.
-			if proc, ferr := os.FindProcess(state.PID); ferr == nil {
-				_ = proc.Kill()
-			}
-			// The supervisor starts openvpn detached as well, so a crashed
-			// supervisor can leave the tunnel up behind it — take that
-			// down too instead of reporting "Disconnected" prematurely.
-			if state.OpenVPNPID > 0 {
-				if proc, ferr := os.FindProcess(state.OpenVPNPID); ferr == nil {
-					_ = proc.Kill()
-				}
-			}
-			_ = daemon.Remove()
-			_ = daemon.RemovePid()
-		}
-
-		fmt.Println("Disconnected.")
 		return nil
 	},
 }

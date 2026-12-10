@@ -57,3 +57,21 @@ func TestRetryWaitsBetweenAttempts(t *testing.T) {
 
 	assert.GreaterOrEqual(t, elapsed, delay*time.Duration(attempts-1))
 }
+
+// TestRetryStopsOnPermanent returns a Permanent error without retrying.
+func TestRetryStopsOnPermanent(t *testing.T) {
+	calls := 0
+	err := Retry(5, time.Millisecond, func() error {
+		calls++
+		return Permanent(errors.New("bad request"))
+	})
+	assert.True(t, IsPermanent(err))
+	assert.EqualError(t, err, "bad request")
+	assert.Equal(t, 1, calls)
+}
+
+// TestPermanentNil keeps a nil error nil.
+func TestPermanentNil(t *testing.T) {
+	assert.NoError(t, Permanent(nil))
+	assert.False(t, IsPermanent(errors.New("transient")))
+}

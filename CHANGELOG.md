@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Security: replace the server-config block list with an allow-list. OpenVPN reads option names with a leading `--`, quotes, escapes or unusual whitespace, so a malicious server could get script directives past the old block list (e.g. `--up` with `--script-security 2`) and run commands as root. It could also overwrite files with `log`/`writepid`, or read local files and send them to itself with `auth-user-pass <file>`. Configs with NUL bytes, overlong lines (which can hide a closing `</ca>` from line-based checks), or unterminated blocks are rejected, and openvpn now always runs with `--script-security 1` after `--config`.
+- Security: authenticate the daemon's control socket with a random token stored in the root-only state file, and protect OpenVPN's management interface with a password file, so other local users can no longer stop the VPN or read its state. The control server now handles each client concurrently, with a timeout and a size limit.
+- Security: the daemon directory must be private to the current user; on Windows it gets an Administrators/SYSTEM/owner-only ACL, and a directory pre-created by another account under `%ProgramData%` is refused.
+- Security: when running as root, the server-list cache lives in root's home directory rather than `$HOME`, so a cache the invoking user can rewrite isn't fed to root's openvpn.
+- `connect -d` hands the daemon its server list and selection through a launch file instead of re-fetching the list and forwarding flags, so the list is fetched once and proxy credentials no longer appear in the daemon's command line. Startup errors (e.g. missing permissions) now fail immediately in the foreground; the daemon's output, including early errors, goes to a fresh `daemon.log`.
+- `status` and `disconnect` now see a daemon that is still connecting, `status` reports an openvpn left running by a dead supervisor, and `disconnect` stops it. The supervisor stops openvpn cleanly on SIGTERM/SIGINT/SIGHUP, and stops waiting as soon as openvpn exits during startup.
+- Foreground `connect` stops openvpn cleanly on Ctrl+C or SIGTERM and waits for it, instead of exiting and leaving it running.
+- Fall back to the expired cached server list when fetching fails; stop retrying 4xx responses and unparseable lists; cap the list download at 32 MB; use the SOCKS5 dialer's own context support.
+- `logs -f` no longer misses lines written between the initial read and following, and picks up a new daemon's log.
+- Replace the archived `survey` prompt with `charmbracelet/huh`.
+- Cleanups: remove `pkg/exec`, the daemon PID file, `vpn.GetList`, legacy selection parsing, and duplicated flag/filter/loop code; pin golangci-lint to the same version in CI and the justfile; run all tests on Windows; limit the docs workflow's write token to pushes to main; set release workflow permissions.
+
 ## 0.8.0
 
 - Enable GoReleaser to publish Winget manifest updates and open PRs on tagged releases.

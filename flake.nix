@@ -15,15 +15,14 @@
         "aarch64-darwin"
       ];
 
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
+      forAllSystems = nixpkgs.lib.genAttrs systems;
 
       vpngate =
         pkgs:
         pkgs.buildGo126Module {
           name = "vpngate";
           src = ./.;
-          vendorHash = "sha256-i+FiEsaRK8Vkr4IUUBIS5/g2/Bde0OGLsTG58ykj5yA=";
-          nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.makeWrapper ];
+          vendorHash = "sha256-CWaeQt0Il15dX0D4c43unqp+mCEEifaT8hA3MxGaado=";
           env.CGO_ENABLED = 0;
           doCheck = false;
         };

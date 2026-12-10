@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 
@@ -59,8 +60,8 @@ func TestStatusStalePID(t *testing.T) {
 // `status` invocation gets EACCES from ReadFile, not ErrNotExist. Skips
 // under root, where chmod 0o000 doesn't actually deny access.
 func TestStatusPermissionDenied(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permission checks don't apply when running as root")
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("chmod 0o000 doesn't deny access to root, or on windows")
 	}
 
 	t.Setenv(daemon.DirEnvVar, t.TempDir())
@@ -82,12 +83,13 @@ func TestStatusConnected(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 
 	snap := daemon.Snapshot{State: "CONNECTED", HostName: "public-vpn-1", IPAddr: "1.2.3.4", CountryLong: "Japan", StartedAt: time.Now().Add(-time.Minute), PID: os.Getpid()}
-	server := daemon.NewControlServer(ln, func() (daemon.Snapshot, error) { return snap, nil }, nil)
+	server := daemon.NewControlServer(ln, "tok", func() (daemon.Snapshot, error) { return snap, nil }, nil)
 	go server.Serve()
 
 	assert.NoError(t, daemon.Save(daemon.State{
 		PID:         os.Getpid(),
 		ControlAddr: ln.Addr().String(),
+		Token:       "tok",
 		HostName:    "public-vpn-1",
 		IPAddr:      "1.2.3.4",
 		CountryLong: "Japan",

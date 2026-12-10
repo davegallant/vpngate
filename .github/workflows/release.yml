@@ -5,6 +5,11 @@ on:
     tags:
       - '*'
 
+# GoReleaser publishes with PERSONAL_GITHUB_TOKEN (it also pushes to the
+# Homebrew tap and winget fork), so the built-in token needs nothing more.
+permissions:
+  contents: read
+
 jobs:
   goreleaser:
     runs-on: ubuntu-latest

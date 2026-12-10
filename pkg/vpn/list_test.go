@@ -32,7 +32,7 @@ func TestGetListWithOptions(t *testing.T) {
 
 // TestParseVpnList parses a local copy of vpn list csv
 func TestParseVpnList(t *testing.T) {
-	dat, err := os.Open("../../test_data/vpn_list.csv")
+	dat, err := os.ReadFile("../../test_data/vpn_list.csv")
 	assert.NoError(t, err)
 
 	servers, err := parseVpnList(dat)

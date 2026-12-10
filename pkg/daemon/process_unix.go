@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"fmt"
 	"os"
 	"syscall"
 )
@@ -14,6 +15,15 @@ func IsAlive(pid int) bool {
 		return false
 	}
 	return process.Signal(syscall.Signal(0)) == nil
+}
+
+// Terminate asks pid to exit (SIGTERM).
+func Terminate(pid int) error {
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return process.Signal(syscall.SIGTERM)
 }
 
 // DetachAttr returns the SysProcAttr that starts a child process in its
@@ -37,4 +47,22 @@ func DetachAttr() *syscall.SysProcAttr {
 // and not world-writable on every mainstream unix.
 func defaultBaseDir() string {
 	return "/var/run"
+}
+
+// ensurePrivateDir creates dir (mode 0700) if needed and checks that it is
+// a real directory owned by the current user with no group or other
+// access.
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || !ok || int(st.Uid) != os.Geteuid() || info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("refusing to use %s: it must be a directory owned by the current user with no group or other access", dir)
+	}
+	return nil
 }

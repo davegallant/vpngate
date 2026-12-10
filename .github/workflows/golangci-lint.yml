@@ -20,6 +20,9 @@ jobs:
           cache-dependency-path: go.sum
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          # Keep in step with the justfile's lint recipe.
+          version: v2.12.2
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - name: test
         run: just test
@@ -33,4 +36,4 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: test
-        run: go test ./pkg/util
+        run: go test ./...

@@ -5,8 +5,6 @@ version: 2
 before:
   hooks:
     - go mod tidy
-    - go get -v
-    - rm -rf dist
 builds:
   - env:
       - CGO_ENABLED=0

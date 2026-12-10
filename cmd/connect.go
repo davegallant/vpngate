@@ -1,19 +1,19 @@
 package cmd
 
 import (
-	"encoding/base64"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	osexec "os/exec"
 	"os/signal"
-	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/AlecAivazis/survey/v2"
+	"github.com/charmbracelet/huh"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 
@@ -23,36 +23,29 @@ import (
 )
 
 var (
-	flagRandom         bool
-	flagReconnect      bool
-	flagProxy          string
-	flagSocks5Proxy    string
-	flagDaemon         bool
-	flagDaemonRun      bool
-	flagDaemonHostname string
+	flagRandom    bool
+	flagReconnect bool
+	flagDaemon    bool
+	flagDaemonRun bool
 )
+
+// daemonReadyTimeout is how long `connect -d` waits for the background
+// connection to come up before handing it off to status/logs.
+const daemonReadyTimeout = 75 * time.Second
 
 func init() {
 	connectCmd.Flags().BoolVarP(&flagRandom, "random", "r", false, "connect to a random server")
 	connectCmd.Flags().BoolVarP(&flagReconnect, "reconnect", "t", false, "continually attempt to connect to the server")
-	connectCmd.Flags().StringVarP(&flagProxy, "proxy", "p", "", "provide a http/https proxy server to make requests through (i.e. http://127.0.0.1:8080)")
-	connectCmd.Flags().StringVarP(&flagSocks5Proxy, "socks5", "s", "", "provide a socks5 proxy server to make requests through (i.e. 127.0.0.1:1080)")
-	connectCmd.Flags().StringVar(&flagCountry, "country", "", "filter by country name or country code (i.e. Japan or jp)")
-	connectCmd.Flags().IntVar(&flagMaxPing, "max-ping", 0, "filter out servers with ping higher than this value")
-	connectCmd.Flags().IntVar(&flagMinScore, "min-score", 0, "filter out servers with score lower than this value")
-	connectCmd.Flags().BoolVar(&flagRefresh, "refresh", false, "refresh the vpn server list cache before connecting")
-	connectCmd.Flags().BoolVar(&flagNoCache, "no-cache", false, "do not read from or write to the vpn server list cache")
+	addServerListFlags(connectCmd, "connecting")
 	connectCmd.Flags().BoolVarP(&flagDaemon, "daemon", "d", false, "run the connection in the background; see 'vpngate status' and 'vpngate disconnect'")
 	connectCmd.Flags().BoolVar(&flagDaemonRun, "__daemon-run", false, "internal: run as the background daemon supervisor")
-	connectCmd.Flags().StringVar(&flagDaemonHostname, "__daemon-hostname", "", "internal: hostname resolved by the foreground process")
 	_ = connectCmd.Flags().MarkHidden("__daemon-run")
-	_ = connectCmd.Flags().MarkHidden("__daemon-hostname")
 	rootCmd.AddCommand(connectCmd)
 }
 
 var connectCmd = &cobra.Command{
 	Use:   "connect",
-	Short: "Connect to a vpn server (survey selection appears if hostname is not provided)",
+	Short: "Connect to a vpn server (an interactive picker appears if hostname is not provided)",
 	Long:  `Connect to a vpn from a list of relay servers. Because openvpn creates a network interface, run the connect command with 'sudo' or a user with escalated privileges.`,
 	Args:  cobra.RangeArgs(0, 1),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -60,240 +53,243 @@ var connectCmd = &cobra.Command{
 			return runSupervisor()
 		}
 
-		vpnServers, err := vpn.GetListWithOptions(flagProxy, flagSocks5Proxy, vpn.ListOptions{Refresh: flagRefresh, NoCache: flagNoCache})
+		vpnServers, err := getServerList()
 		if err != nil {
 			return err
 		}
-
-		vpnServers = filterServers(vpnServers)
-		if len(*vpnServers) == 0 {
+		servers := *filterServers(vpnServers)
+		if len(servers) == 0 {
 			return fmt.Errorf("no vpn servers matched the provided filters")
 		}
 
-		// Build rich server selection options and lookup map.
-		serverSelection, serverMap := buildServerSelection(*vpnServers)
-
-		selection := ""
-		var serverSelected vpn.Server
-
+		// With --random, server stays the zero value: each attempt picks
+		// its own.
+		var server vpn.Server
 		if !flagRandom {
-			if len(args) > 0 {
-				selection = args[0]
-			} else {
-				prompt := &survey.Select{
-					Message: "Choose a server:",
-					Options: serverSelection,
-				}
-				if err := survey.AskOne(prompt, &selection, survey.WithPageSize(10)); err != nil {
-					return fmt.Errorf("unable to obtain hostname from survey: %w", err)
-				}
-			}
-
-			// Lookup server from selection using map for O(1) lookup.
-			if server, exists := serverMap[selection]; exists {
-				serverSelected = server
-			} else if server, exists := serverMap[extractHostname(selection)]; exists {
-				serverSelected = server
-			} else {
-				return fmt.Errorf("server %q was not found", selection)
+			if server, err = selectServer(servers, args); err != nil {
+				return err
 			}
 		}
 
 		if flagDaemon {
-			return startDaemon(serverSelected)
+			return startDaemon(launchPlan{
+				Servers:   servers,
+				HostName:  server.HostName,
+				Random:    flagRandom,
+				Reconnect: flagReconnect,
+			})
 		}
-
-		// currentConfigPath tracks the live temp config so a SIGINT/SIGTERM
-		// arriving while openvpn runs still removes it — otherwise every
-		// Ctrl+C leaks a file in /tmp.
-		var currentConfigPath atomic.Value
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-		defer signal.Stop(sigCh)
-		go func() {
-			<-sigCh
-			if p, ok := currentConfigPath.Load().(string); ok && p != "" {
-				_ = os.Remove(p)
-			}
-			os.Exit(130)
-		}()
-
-		backoff := util.NewBackoff(2*time.Second, time.Minute)
-
-		for {
-			if flagRandom {
-				// Select a random server
-				serverSelected = (*vpnServers)[rand.IntN(len(*vpnServers))]
-			}
-
-			decodedConfig, err := base64.StdEncoding.DecodeString(serverSelected.OpenVpnConfigData)
-			if err != nil {
-				return err
-			}
-
-			// VPNGate configs come from volunteer-run servers: strip any
-			// script/plugin directives before handing the file to openvpn.
-			config, stripped := vpn.SanitizeConfig(decodedConfig)
-			if len(stripped) > 0 {
-				log.Warn().Msgf("disabled script directives from server config: %s", strings.Join(stripped, ", "))
-			}
-
-			tmpfile, err := os.CreateTemp("", "vpngate-openvpn-config-")
-			if err != nil {
-				return err
-			}
-
-			if _, err := tmpfile.Write(config); err != nil {
-				_ = tmpfile.Close()
-				_ = os.Remove(tmpfile.Name())
-				return err
-			}
-
-			if err := tmpfile.Close(); err != nil {
-				_ = os.Remove(tmpfile.Name())
-				return err
-			}
-
-			log.Info().Msgf("Connecting to %s (%s) in %s", serverSelected.HostName, serverSelected.IPAddr, serverSelected.CountryLong)
-
-			currentConfigPath.Store(tmpfile.Name())
-			started := time.Now()
-			err = vpn.Connect(tmpfile.Name())
-			currentConfigPath.Store("")
-
-			// Always try to clean up temporary file
-			_ = os.Remove(tmpfile.Name())
-
-			if !flagReconnect {
-				if err != nil {
-					return fmt.Errorf("vpn connection failed: %w", err)
-				}
-				return nil
-			}
-
-			// Reconnect mode: back off before retrying so a dead server
-			// doesn't spin the loop. A connection that lived a while
-			// resets the sequence — the next retry should be prompt.
-			if time.Since(started) > 30*time.Second {
-				backoff.Reset()
-			}
-			if err != nil {
-				log.Error().Err(err).Msg("connection attempt failed, retrying")
-			}
-			time.Sleep(backoff.Next())
-		}
+		return connectForeground(cmd.Context(), servers, server)
 	},
 }
 
-// startDaemon re-execs the current binary detached from the terminal so
-// it can run connect in the background, then waits for it to report a
-// successful connection. serverSelected is the zero value when --random
-// was passed — the daemon resolves its own server in that case, possibly
-// reselecting on every reconnect attempt.
-func startDaemon(serverSelected vpn.Server) error {
-	if state, err := daemon.Load(); err == nil {
-		if daemon.IsAlive(state.PID) {
-			return fmt.Errorf("already connected to %s (PID %d); run 'vpngate disconnect' first", state.HostName, state.PID)
-		}
-		_ = daemon.Remove()
-	} else if os.IsNotExist(err) {
-		// No state file — but a daemon may still be negotiating its first
-		// connection, since state is only written once the tunnel is up.
-		if pid, perr := daemon.ReadPid(); perr == nil {
-			if daemon.IsAlive(pid) {
-				return fmt.Errorf("a background connection is already starting (PID %d)", pid)
-			}
-			_ = daemon.RemovePid()
-		}
+// selectServer resolves the server named on the command line (by
+// hostname), or asks the user to pick one.
+func selectServer(servers []vpn.Server, args []string) (vpn.Server, error) {
+	labels, byKey := buildServerSelection(servers)
+
+	var selection string
+	if len(args) > 0 {
+		selection = strings.TrimSpace(args[0])
 	} else {
+		prompt := huh.NewSelect[string]().
+			Title("Choose a server:").
+			Options(huh.NewOptions(labels...)...).
+			Height(12).
+			Value(&selection)
+		if err := prompt.Run(); err != nil {
+			return vpn.Server{}, fmt.Errorf("unable to obtain a server selection: %w", err)
+		}
+	}
+
+	if server, ok := byKey[selection]; ok {
+		return server, nil
+	}
+	return vpn.Server{}, fmt.Errorf("server %q was not found", selection)
+}
+
+func randomServer(servers []vpn.Server) vpn.Server {
+	return servers[rand.IntN(len(servers))]
+}
+
+// connectForeground runs openvpn in the foreground until it exits, or,
+// with --reconnect, until interrupted.
+func connectForeground(parent context.Context, servers []vpn.Server, server vpn.Server) error {
+	// On Ctrl+C or SIGTERM, cancelling ctx makes vpn.Connect stop openvpn
+	// cleanly and wait for it, rather than exiting with it still running.
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	err := connectLoop(ctx, flagReconnect, func() error {
+		if flagRandom {
+			server = randomServer(servers)
+		}
+		return connectOnceForeground(ctx, server)
+	})
+	if err != nil {
+		return fmt.Errorf("vpn connection failed: %w", err)
+	}
+	return nil
+}
+
+func connectOnceForeground(ctx context.Context, server vpn.Server) error {
+	config, err := server.OpenVPNConfig()
+	if err != nil {
+		// Retrying the same server can't fix its config; a random pick
+		// next time might.
+		if !flagRandom {
+			return util.Permanent(err)
+		}
 		return err
 	}
+
+	tmpfile, err := os.CreateTemp("", "vpngate-openvpn-config-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpfile.Name()) }()
+	if _, err := tmpfile.Write(config); err != nil {
+		_ = tmpfile.Close()
+		return err
+	}
+	if err := tmpfile.Close(); err != nil {
+		return err
+	}
+
+	log.Info().Msgf("Connecting to %s (%s) in %s", server.HostName, server.IPAddr, server.CountryLong)
+	return vpn.Connect(ctx, tmpfile.Name())
+}
+
+// connectLoop runs attempt once or, with reconnect, again each time it
+// returns — backing off so a dead server doesn't spin the loop, and
+// resetting the backoff after a connection that lived a while. It returns
+// nil once ctx is cancelled, and otherwise the error of an attempt that
+// failed without reconnect, or with an error retrying can't fix.
+func connectLoop(ctx context.Context, reconnect bool, attempt func() error) error {
+	backoff := util.NewBackoff(2*time.Second, time.Minute)
+	for {
+		started := time.Now()
+		err := attempt()
+		switch {
+		case ctx.Err() != nil:
+			return nil
+		case !reconnect, errors.Is(err, vpn.ErrOpenVPNNotFound), util.IsPermanent(err):
+			return err
+		}
+
+		if time.Since(started) > 30*time.Second {
+			backoff.Reset()
+		}
+		if err != nil {
+			log.Error().Err(err).Msg("connection attempt failed, retrying")
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff.Next()):
+		}
+	}
+}
+
+// launchPlan is what `connect -d` hands the daemon supervisor through
+// daemon.LaunchPath(): the filtered server list and the selection already
+// made, so the daemon doesn't fetch the list again (it may have changed),
+// and proxy settings never appear on its command line, where ps would
+// show them.
+type launchPlan struct {
+	Servers   []vpn.Server `json:"servers"`
+	HostName  string       `json:"hostname,omitempty"` // unset with Random
+	Random    bool         `json:"random"`
+	Reconnect bool         `json:"reconnect"`
+}
+
+// startDaemon re-execs the current binary detached from the terminal to
+// run the connection in the background, then waits for it to report a
+// successful connection.
+func startDaemon(plan launchPlan) error {
+	if state, err := daemon.Load(); err == nil {
+		if daemon.IsAlive(state.PID) {
+			return fmt.Errorf("a background connection is already running (PID %d); run 'vpngate disconnect' first", state.PID)
+		}
+		_ = daemon.Remove()
+	} else if os.IsPermission(err) {
+		return fmt.Errorf("insufficient permissions to manage the background connection (try with sudo): %w", err)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	// Setting up the daemon directory (root-only on unix) doubles as the
+	// privilege check: fail here, where the user sees it, rather than in a
+	// detached child.
+	if err := daemon.EnsureDir(); err != nil {
+		return fmt.Errorf("preparing %s (run with sudo?): %w", daemon.Dir(), err)
+	}
+	data, err := json.Marshal(plan)
+	if err != nil {
+		return err
+	}
+	if err := util.WriteFileAtomic(daemon.LaunchPath(), data, 0o600); err != nil {
+		return err
+	}
+
+	// Each daemon starts a fresh log, and gets it as its stdout/stderr, so
+	// even errors from before it sets up logging end up there.
+	logFile, err := os.OpenFile(daemon.LogPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = logFile.Close() }()
 
 	selfPath, err := os.Executable()
 	if err != nil {
 		return err
 	}
-
-	childArgs := []string{"connect", "--__daemon-run"}
-	if !flagRandom {
-		childArgs = append(childArgs, "--__daemon-hostname", serverSelected.HostName)
-	}
-	childArgs = append(childArgs, forwardableConnectArgs()...)
-
-	child := osexec.Command(selfPath, childArgs...)
+	child := osexec.Command(selfPath, "connect", "--__daemon-run")
+	child.Stdout, child.Stderr = logFile, logFile
 	child.SysProcAttr = daemon.DetachAttr()
-
 	if err := child.Start(); err != nil {
+		_ = os.Remove(daemon.LaunchPath())
 		return fmt.Errorf("starting background daemon: %w", err)
 	}
-	if err := child.Process.Release(); err != nil {
-		return err
-	}
 
-	return waitForDaemonReady(75 * time.Second)
+	// Wait for the child (rather than releasing it) so its exit is seen
+	// at once: an unreaped child still looks alive to a PID check.
+	exited := make(chan struct{})
+	go func() {
+		_ = child.Wait()
+		close(exited)
+	}()
+	return waitForDaemonReady(child.Process.Pid, exited, daemonReadyTimeout)
 }
 
-// forwardableConnectArgs reproduces the subset of connect's own flags
-// that the re-exec'd daemon supervisor needs to repeat the same server
-// selection and connection behavior.
-func forwardableConnectArgs() []string {
-	var args []string
-	if flagReconnect {
-		args = append(args, "--reconnect")
-	}
-	if flagRandom {
-		args = append(args, "--random")
-	}
-	if flagProxy != "" {
-		args = append(args, "--proxy", flagProxy)
-	}
-	if flagSocks5Proxy != "" {
-		args = append(args, "--socks5", flagSocks5Proxy)
-	}
-	if flagCountry != "" {
-		args = append(args, "--country", flagCountry)
-	}
-	if flagMaxPing != 0 {
-		args = append(args, "--max-ping", strconv.Itoa(flagMaxPing))
-	}
-	if flagMinScore != 0 {
-		args = append(args, "--min-score", strconv.Itoa(flagMinScore))
-	}
-	if flagRefresh {
-		args = append(args, "--refresh")
-	}
-	if flagNoCache {
-		args = append(args, "--no-cache")
-	}
-	return args
-}
-
-// waitForDaemonReady polls for the daemon's state file to appear,
-// signalling the tunnel is up. It fails fast when the daemon process dies
-// before connecting, and surfaces the tail of the daemon log when it
-// times out instead.
-func waitForDaemonReady(timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
+// waitForDaemonReady polls the daemon's state file until it reports the
+// tunnel is up. It fails fast, with the tail of the daemon log, when the
+// daemon exits first; on timeout it leaves a still-connecting daemon
+// running and says how to check on or stop it.
+func waitForDaemonReady(pid int, exited <-chan struct{}, timeout time.Duration) error {
+	err := util.Poll(timeout, 200*time.Millisecond, func() (bool, error) {
+		select {
+		case <-exited:
+			return false, fmt.Errorf("background connection failed; see %s\n%s", daemon.LogPath(), tailLog())
+		default:
+		}
 		state, err := daemon.Load()
-		if err == nil {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if state.Connected {
 			fmt.Printf("Connected in background to %s (PID %d)\n", state.HostName, state.PID)
-			return nil
+			return true, nil
 		}
-		if !os.IsNotExist(err) {
-			return err
-		}
-		// The daemon died before the tunnel came up — don't wait out the
-		// full timeout; the log has the reason.
-		if pid, perr := daemon.ReadPid(); perr == nil && !daemon.IsAlive(pid) {
-			_ = daemon.RemovePid()
-			return fmt.Errorf("background connection failed; see %s\n%s", daemon.LogPath(), tailLog())
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for background connection; see %s\n%s", daemon.LogPath(), tailLog())
-		}
-		time.Sleep(200 * time.Millisecond)
+		return false, nil
+	})
+	if errors.Is(err, util.ErrTimeout) {
+		return fmt.Errorf("the background connection (PID %d) is still starting; check 'vpngate status' or 'vpngate logs', or stop it with 'vpngate disconnect'", pid)
 	}
+	return err
 }
 
 // tailLog returns the last few lines of the daemon log for error
@@ -344,26 +340,4 @@ func countryFlag(countryShort string) string {
 		flag.WriteRune(0x1F1E6 + (r - 'A'))
 	}
 	return flag.String()
-}
-
-// extractHostname extracts the hostname from a manually provided argument or legacy selection string.
-func extractHostname(selection string) string {
-	selection = strings.TrimSpace(selection)
-
-	parts := strings.Split(selection, " | ")
-	if len(parts) > 0 {
-		selection = strings.TrimSpace(parts[0])
-	}
-
-	parts = strings.Split(selection, " (")
-	if len(parts) > 0 {
-		selection = strings.TrimSpace(parts[0])
-	}
-
-	parts = strings.Fields(selection)
-	if len(parts) > 0 {
-		return parts[0]
-	}
-
-	return selection
 }

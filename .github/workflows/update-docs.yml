@@ -1,11 +1,11 @@
 name: Update Documentation
 
+# Only on main: the job runs the repo's code (and its dependencies) with a
+# write token, which pull requests (e.g. Renovate's) shouldn't get.
 on:
   push:
     branches:
       - main
-      - master
-  pull_request:
 
 permissions:
   contents: write
@@ -15,13 +15,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.head_ref }}
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
-          go-version: '1.26.2'
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
 
       - name: Update CLI docs
         run: go run ./tools/gendocs

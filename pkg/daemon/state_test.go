@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// TestSaveLoadRemove round-trips the state file.
 func TestSaveLoadRemove(t *testing.T) {
 	t.Setenv(DirEnvVar, t.TempDir())
 
@@ -19,6 +20,8 @@ func TestSaveLoadRemove(t *testing.T) {
 		PID:         12345,
 		OpenVPNPID:  12346,
 		ControlAddr: "127.0.0.1:9999",
+		Token:       "tok",
+		Connected:   true,
 		HostName:    "public-vpn-1",
 		IPAddr:      "1.2.3.4",
 		CountryLong: "Japan",
@@ -31,6 +34,8 @@ func TestSaveLoadRemove(t *testing.T) {
 	assert.Equal(t, want.PID, got.PID)
 	assert.Equal(t, want.OpenVPNPID, got.OpenVPNPID)
 	assert.Equal(t, want.ControlAddr, got.ControlAddr)
+	assert.Equal(t, want.Token, got.Token)
+	assert.True(t, got.Connected)
 	assert.Equal(t, want.HostName, got.HostName)
 	assert.Equal(t, want.IPAddr, got.IPAddr)
 	assert.Equal(t, want.CountryLong, got.CountryLong)
@@ -44,6 +49,7 @@ func TestSaveLoadRemove(t *testing.T) {
 	assert.NoError(t, Remove())
 }
 
+// TestDirUsesEnvOverride honors VPNGATE_DAEMON_DIR.
 func TestDirUsesEnvOverride(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv(DirEnvVar, tmp)

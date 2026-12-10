@@ -1,13 +1,15 @@
 package cmd
 
 import (
-	"encoding/base64"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net"
 	"os"
-	"strings"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -18,242 +20,257 @@ import (
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
-// supervisor owns a single daemon's lifecycle: it launches openvpn,
-// tracks the currently-active management connection, answers control
-// requests from separate `status`/`disconnect` invocations, and — when
-// --reconnect is set — restarts openvpn if it exits on its own.
-type supervisor struct {
-	vpnServers []vpn.Server
-	random     bool
-	reconnect  bool
-	logFile    *os.File
-	control    *daemon.ControlServer
-	// wake interrupts the backoff sleep between reconnect attempts so
-	// handleStop is prompt even when no openvpn process is running.
-	wake chan struct{}
+const (
+	// connectTimeout bounds each wait while openvpn starts: for its
+	// management interface, then for it to report CONNECTED.
+	connectTimeout = 30 * time.Second
+	// stopGrace is how long openvpn gets to exit cleanly before it's
+	// killed.
+	stopGrace = 10 * time.Second
+)
 
-	mu        sync.Mutex
-	server    vpn.Server
-	startedAt time.Time
-	mgmt      *daemon.Management
-	stopping  bool
+// errOpenVPNExited reports that openvpn exited before connecting; its
+// output in the daemon log says why.
+var errOpenVPNExited = errors.New("openvpn exited while connecting")
+
+// supervisor owns a single daemon's lifecycle: it launches openvpn,
+// tracks the current connection, answers control requests from separate
+// `status`/`disconnect` invocations, and — with Reconnect — restarts
+// openvpn when it exits on its own.
+type supervisor struct {
+	plan    launchPlan
+	token   string
+	control *daemon.ControlServer
+	// ctx is cancelled to stop the daemon: by a STOP request or a signal.
+	ctx  context.Context
+	stop context.CancelFunc
+
+	mu         sync.Mutex
+	server     vpn.Server
+	openvpnPID int
+	mgmt       *daemon.Management // set while connected
+	startedAt  time.Time
 }
 
 // runSupervisor is the entry point used when connect is re-exec'd with
-// --__daemon-run: it resolves the server to connect to, opens the
-// control socket, and runs the connect/reconnect loop until told to
-// stop.
+// --__daemon-run: it reads the launch plan the foreground process left,
+// opens the control socket, and runs the connect/reconnect loop until
+// told to stop.
 func runSupervisor() error {
-	vpnServers, err := vpn.GetListWithOptions(flagProxy, flagSocks5Proxy, vpn.ListOptions{Refresh: flagRefresh, NoCache: flagNoCache})
+	// startDaemon made daemon.log this process's stdout/stderr.
+	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr, NoColor: true})
+
+	plan, err := readLaunchPlan()
 	if err != nil {
 		return err
 	}
-	filtered := *filterServers(vpnServers)
-	if len(filtered) == 0 {
-		return fmt.Errorf("no vpn servers matched the provided filters")
-	}
-
 	var initial vpn.Server
-	if flagRandom {
-		initial = filtered[rand.IntN(len(filtered))]
-	} else {
-		found := false
-		for _, s := range filtered {
-			if s.HostName == flagDaemonHostname {
-				initial = s
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("server %q was not found", flagDaemonHostname)
-		}
-	}
-
-	if err := os.MkdirAll(daemon.Dir(), 0o700); err != nil {
+	if plan.Random {
+		initial = randomServer(plan.Servers)
+	} else if initial, err = findServer(plan.Servers, plan.HostName); err != nil {
 		return err
 	}
-	logFile, err := os.OpenFile(daemon.LogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+
+	token, err := daemon.NewToken()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = logFile.Close() }()
-
-	// The supervisor is a detached, re-exec'd child: nothing connects its
-	// stdout/stderr back to the terminal the user is watching, so the
-	// default console logger would silently discard everything (e.g. an
-	// "openvpn is required" failure before openvpn ever starts, which
-	// never reaches daemon.log otherwise). Redirect it to daemon.log,
-	// the one place the foreground process points users at on failure.
-	log.Logger = log.Output(zerolog.ConsoleWriter{Out: logFile, NoColor: true})
-
 	controlLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 
-	s := &supervisor{
-		vpnServers: filtered,
-		random:     flagRandom,
-		reconnect:  flagReconnect,
-		logFile:    logFile,
-		server:     initial,
-		wake:       make(chan struct{}, 1),
-	}
-	s.control = daemon.NewControlServer(controlLn, s.handleStatus, s.handleStop)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	s := &supervisor{plan: plan, token: token, ctx: ctx, stop: stop, server: initial}
+	s.control = daemon.NewControlServer(controlLn, token, s.handleStatus, stop)
 	go s.control.Serve()
 
-	// Record the PID before the first attempt so the foreground process
-	// can tell "daemon died during startup" apart from "daemon still
-	// negotiating", and refuse to start a second daemon meanwhile.
-	if err := daemon.WritePid(os.Getpid()); err != nil {
+	// A signal (kill, shutdown) stops the daemon the way `disconnect`
+	// does, instead of leaving openvpn running unsupervised.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(signals)
+	go func() {
+		select {
+		case <-signals:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+
+	// Publish state before the first attempt, so status/disconnect can
+	// see and stop a daemon that is still connecting.
+	if err := s.setConnection(initial, 0, nil); err != nil {
 		return err
 	}
-
 	return s.run()
+}
+
+// readLaunchPlan reads and removes the plan startDaemon wrote.
+func readLaunchPlan() (launchPlan, error) {
+	var plan launchPlan
+	data, err := os.ReadFile(daemon.LaunchPath())
+	if err != nil {
+		return plan, fmt.Errorf("reading the launch plan: %w", err)
+	}
+	_ = os.Remove(daemon.LaunchPath())
+	if err := json.Unmarshal(data, &plan); err != nil {
+		return plan, fmt.Errorf("parsing the launch plan: %w", err)
+	}
+	if len(plan.Servers) == 0 {
+		return plan, errors.New("the launch plan has no servers")
+	}
+	return plan, nil
+}
+
+func findServer(servers []vpn.Server, hostName string) (vpn.Server, error) {
+	for _, s := range servers {
+		if s.HostName == hostName {
+			return s, nil
+		}
+	}
+	return vpn.Server{}, fmt.Errorf("server %q was not found", hostName)
 }
 
 func (s *supervisor) run() error {
 	defer func() {
 		_ = daemon.Remove()
-		_ = daemon.RemovePid()
 		_ = os.Remove(daemon.ConfigPath())
+		_ = os.Remove(daemon.ManagementPasswordPath())
 	}()
 
-	backoff := util.NewBackoff(2*time.Second, time.Minute)
-
-	for {
+	return connectLoop(s.ctx, s.plan.Reconnect, func() error {
 		s.mu.Lock()
-		if s.stopping {
-			s.mu.Unlock()
-			return nil
-		}
-		if s.random {
-			s.server = s.vpnServers[rand.IntN(len(s.vpnServers))]
+		if s.plan.Random {
+			s.server = randomServer(s.plan.Servers)
 		}
 		server := s.server
 		s.mu.Unlock()
-
-		started := time.Now()
-		err := s.connectOnce(server)
-		if err != nil {
-			log.Error().Err(err).Msg("daemon connection attempt failed")
-			if !s.reconnect {
-				return err
-			}
-		}
-
-		s.mu.Lock()
-		stopping := s.stopping
-		s.mu.Unlock()
-		if stopping || !s.reconnect {
-			return nil
-		}
-
-		// Back off before retrying so a dead server doesn't spin the
-		// loop. A connection that lived a while resets the sequence.
-		if time.Since(started) > 30*time.Second {
-			backoff.Reset()
-		}
-		select {
-		case <-time.After(backoff.Next()):
-		case <-s.wake:
-			// disconnect() arrived during backoff — loop around so
-			// the stopping check above exits promptly.
-		}
-	}
+		return s.connectOnce(server)
+	})
 }
 
 // connectOnce starts openvpn for server, waits for it to report a
-// successful connection, records daemon state, and blocks until it
-// exits (either on its own or because handleStop signaled it).
+// successful connection, records daemon state, and blocks until openvpn
+// exits on its own or the daemon is told to stop.
 func (s *supervisor) connectOnce(server vpn.Server) error {
-	decoded, err := base64.StdEncoding.DecodeString(server.OpenVpnConfigData)
+	config, err := server.OpenVPNConfig()
+	if err != nil {
+		// Retrying the same server can't fix its config; a random pick
+		// next time might.
+		if !s.plan.Random {
+			return util.Permanent(err)
+		}
+		return err
+	}
+	if err := util.WriteFileAtomic(daemon.ConfigPath(), config, 0o600); err != nil {
+		return err
+	}
+	password, err := daemon.NewToken()
 	if err != nil {
 		return err
 	}
-
-	// VPNGate configs come from volunteer-run servers: strip any
-	// script/plugin directives before handing the file to openvpn.
-	config, stripped := vpn.SanitizeConfig(decoded)
-	if len(stripped) > 0 {
-		log.Warn().Msgf("disabled script directives from server config: %s", strings.Join(stripped, ", "))
-	}
-	if err := os.WriteFile(daemon.ConfigPath(), config, 0o600); err != nil {
+	if err := util.WriteFileAtomic(daemon.ManagementPasswordPath(), []byte(password+"\n"), 0o600); err != nil {
 		return err
 	}
-
 	mgmtAddr, err := reserveLoopbackAddr()
 	if err != nil {
 		return err
 	}
 
-	cmd, err := vpn.ConnectDetached(daemon.ConfigPath(), mgmtAddr, s.logFile, daemon.DetachAttr())
+	cmd, err := vpn.ConnectDetached(daemon.ConfigPath(), mgmtAddr, daemon.ManagementPasswordPath(), os.Stderr, daemon.DetachAttr())
 	if err != nil {
-		return fmt.Errorf("starting openvpn: %w", err)
-	}
-
-	mgmt, err := waitForManagement(mgmtAddr, 30*time.Second)
-	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 		return err
 	}
+	// Wait in the background, so every step below can stop waiting as
+	// soon as openvpn exits.
+	exited := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(exited)
+	}()
 
-	// The state file (and the foreground's "Connected" message) should
-	// mean the tunnel is up — not just that the management interface
-	// answered.
-	if err := waitForConnectedState(mgmt, 30*time.Second); err != nil {
-		_ = mgmt.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return err
-	}
-
-	startedAt := time.Now()
-	s.mu.Lock()
-	if s.stopping {
-		// disconnect() arrived while we were still connecting — undo
-		// this attempt instead of publishing state for a connection
-		// nobody asked for.
-		s.mu.Unlock()
-		_ = mgmt.Disconnect()
-		_ = mgmt.Close()
-		_ = cmd.Wait()
-		return nil
-	}
-	s.server = server
-	s.startedAt = startedAt
-	s.mgmt = mgmt
-	s.mu.Unlock()
-
-	if err := daemon.Save(daemon.State{
-		PID:         os.Getpid(),
-		OpenVPNPID:  cmd.Process.Pid,
-		ControlAddr: s.control.Addr(),
-		HostName:    server.HostName,
-		IPAddr:      server.IPAddr,
-		CountryLong: server.CountryLong,
-		StartedAt:   startedAt,
-	}); err != nil {
-		_ = mgmt.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+	mgmt, err := s.awaitConnected(server, cmd.Process.Pid, mgmtAddr, password, exited)
+	if err != nil {
+		stopOpenVPN(cmd.Process, mgmt, exited)
+		if mgmt != nil {
+			_ = mgmt.Close()
+		}
+		_ = s.setConnection(server, 0, nil)
 		return err
 	}
 
 	log.Info().Msgf("Connected in background to %s (%s) in %s", server.HostName, server.IPAddr, server.CountryLong)
-
-	waitErr := cmd.Wait()
-
-	s.mu.Lock()
-	if s.mgmt != nil {
-		_ = s.mgmt.Close()
-		s.mgmt = nil
+	select {
+	case <-exited:
+	case <-s.ctx.Done():
+		stopOpenVPN(cmd.Process, mgmt, exited)
 	}
-	s.mu.Unlock()
-
+	_ = mgmt.Close()
+	_ = s.setConnection(server, 0, nil)
 	return waitErr
+}
+
+// awaitConnected waits for openvpn's management interface, then for
+// openvpn to report CONNECTED, and publishes the connection. It gives up
+// early if openvpn exits or the daemon is told to stop. It returns the
+// management connection, if it got one, even on error.
+func (s *supervisor) awaitConnected(server vpn.Server, pid int, addr, password string, exited <-chan struct{}) (*daemon.Management, error) {
+	// Record openvpn's PID straight away, so disconnect can stop it even
+	// if this process dies mid-connect.
+	if err := s.setConnection(server, pid, nil); err != nil {
+		return nil, err
+	}
+	mgmt, err := waitForManagement(s.ctx, addr, password, connectTimeout, exited)
+	if err != nil {
+		return nil, err
+	}
+	if err := waitForConnectedState(s.ctx, mgmt, connectTimeout, exited); err != nil {
+		return mgmt, err
+	}
+	return mgmt, s.setConnection(server, pid, mgmt)
+}
+
+// setConnection records the current server, openvpn PID and management
+// connection (nil until connected), and saves them to the state file.
+func (s *supervisor) setConnection(server vpn.Server, openvpnPID int, mgmt *daemon.Management) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.server, s.openvpnPID, s.mgmt = server, openvpnPID, mgmt
+	s.startedAt = time.Time{}
+	if mgmt != nil {
+		s.startedAt = time.Now()
+	}
+	return daemon.Save(daemon.State{
+		PID:         os.Getpid(),
+		OpenVPNPID:  openvpnPID,
+		ControlAddr: s.control.Addr(),
+		Token:       s.token,
+		Connected:   mgmt != nil,
+		HostName:    server.HostName,
+		IPAddr:      server.IPAddr,
+		CountryLong: server.CountryLong,
+		StartedAt:   s.startedAt,
+	})
+}
+
+// stopOpenVPN asks openvpn to exit cleanly — over the management
+// interface when there is one, otherwise with an interrupt — and kills it
+// if it hasn't exited after stopGrace.
+func stopOpenVPN(p *os.Process, mgmt *daemon.Management, exited <-chan struct{}) {
+	if mgmt != nil {
+		_ = mgmt.Disconnect()
+	} else {
+		_ = p.Signal(os.Interrupt) // unsupported on Windows; the kill below covers it
+	}
+	select {
+	case <-exited:
+	case <-time.After(stopGrace):
+		_ = p.Kill()
+		<-exited
+	}
 }
 
 // reserveLoopbackAddr picks a free loopback TCP port by opening then
@@ -271,43 +288,62 @@ func reserveLoopbackAddr() (string, error) {
 	return addr, nil
 }
 
-// waitForManagement polls addr until OpenVPN's management interface
-// accepts a connection, or timeout elapses.
-func waitForManagement(addr string, timeout time.Duration) (*daemon.Management, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		mgmt, err := daemon.DialManagement(addr, time.Second)
-		if err == nil {
-			return mgmt, nil
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out waiting for openvpn management interface: %w", err)
-		}
-		time.Sleep(200 * time.Millisecond)
+// interrupted reports why to stop waiting on openvpn, if there's a reason.
+func interrupted(ctx context.Context, exited <-chan struct{}) error {
+	select {
+	case <-exited:
+		return errOpenVPNExited
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return nil
 	}
 }
 
-// waitForConnectedState polls the management interface until openvpn
-// reports CONNECTED, fails fast if openvpn starts exiting, or timeout
+// waitForManagement polls addr until OpenVPN's management interface
+// accepts a connection, openvpn exits, ctx is cancelled, or timeout
 // elapses.
-func waitForConnectedState(mgmt *daemon.Management, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		state, err := mgmt.State()
-		if err != nil {
-			return fmt.Errorf("reading openvpn connection state: %w", err)
+func waitForManagement(ctx context.Context, addr, password string, timeout time.Duration, exited <-chan struct{}) (*daemon.Management, error) {
+	var mgmt *daemon.Management
+	var dialErr error
+	err := util.Poll(timeout, 200*time.Millisecond, func() (bool, error) {
+		if err := interrupted(ctx, exited); err != nil {
+			return false, err
+		}
+		mgmt, dialErr = daemon.DialManagement(addr, password, time.Second)
+		return dialErr == nil, nil
+	})
+	if errors.Is(err, util.ErrTimeout) {
+		return nil, fmt.Errorf("timed out waiting for openvpn management interface: %w", dialErr)
+	}
+	return mgmt, err
+}
+
+// waitForConnectedState polls the management interface until openvpn
+// reports CONNECTED, fails fast if openvpn starts exiting or ctx is
+// cancelled, or gives up after timeout.
+func waitForConnectedState(ctx context.Context, mgmt *daemon.Management, timeout time.Duration, exited <-chan struct{}) error {
+	var state string
+	err := util.Poll(timeout, 500*time.Millisecond, func() (bool, error) {
+		if err := interrupted(ctx, exited); err != nil {
+			return false, err
+		}
+		var err error
+		if state, err = mgmt.State(); err != nil {
+			return false, fmt.Errorf("reading openvpn connection state: %w", err)
 		}
 		switch state {
 		case "CONNECTED":
-			return nil
+			return true, nil
 		case "EXITING":
-			return fmt.Errorf("openvpn exited while connecting")
+			return false, errOpenVPNExited
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for openvpn to report CONNECTED (last state %q)", state)
-		}
-		time.Sleep(500 * time.Millisecond)
+		return false, nil
+	})
+	if errors.Is(err, util.ErrTimeout) {
+		return fmt.Errorf("timed out waiting for openvpn to report CONNECTED (last state %q)", state)
 	}
+	return err
 }
 
 // handleStatus answers a STATUS control request with the supervisor's
@@ -334,27 +370,4 @@ func (s *supervisor) handleStatus() (daemon.Snapshot, error) {
 		StartedAt:   startedAt,
 		PID:         os.Getpid(),
 	}, nil
-}
-
-// handleStop answers a STOP control request: it marks the supervisor as
-// stopping (so the reconnect loop in run() won't respawn openvpn) and,
-// if openvpn is currently connected, asks it to exit cleanly. run()
-// observes s.stopping either when connectOnce's cmd.Wait() returns or,
-// if no openvpn is running yet, on its next loop iteration.
-func (s *supervisor) handleStop() {
-	s.mu.Lock()
-	s.stopping = true
-	mgmt := s.mgmt
-	s.mu.Unlock()
-
-	// Interrupt a backoff sleep between attempts so disconnect stays
-	// prompt even when no openvpn process is currently running.
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
-
-	if mgmt != nil {
-		_ = mgmt.Disconnect()
-	}
 }

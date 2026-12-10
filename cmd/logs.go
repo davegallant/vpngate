@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -34,7 +35,7 @@ var logsCmd = &cobra.Command{
 }
 
 func runLogs(w io.Writer, path string, lines int, follow bool) error {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			_, err := fmt.Fprintln(w, "No daemon log yet; start one with 'connect -d'.")
@@ -50,7 +51,12 @@ func runLogs(w io.Writer, path string, lines int, follow bool) error {
 		}
 		return err
 	}
+	defer func() { _ = f.Close() }()
 
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
 	if lines > 0 {
 		data = []byte(lastLines(data, lines))
 	}
@@ -58,7 +64,7 @@ func runLogs(w io.Writer, path string, lines int, follow bool) error {
 		if _, err := w.Write(data); err != nil {
 			return err
 		}
-		if !strings.HasSuffix(string(data), "\n") {
+		if !bytes.HasSuffix(data, []byte("\n")) {
 			if _, err := fmt.Fprintln(w); err != nil {
 				return err
 			}
@@ -68,36 +74,44 @@ func runLogs(w io.Writer, path string, lines int, follow bool) error {
 	if !follow {
 		return nil
 	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
-		return err
-	}
+	// Carry on from where the read above stopped, so nothing written in
+	// between is missed.
 	return followFile(w, f)
 }
 
 // followFile polls f for new content and writes it to w as it arrives,
-// like `tail -f`. It blocks until the read loop hits an error other than
-// EOF (e.g. the caller is interrupted).
+// like `tail -f`, starting over from the top when the file is truncated
+// (each new daemon starts a fresh log). It blocks until the read loop
+// hits an error other than EOF (e.g. the caller is interrupted).
 func followFile(w io.Writer, f *os.File) error {
+	offset, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
 	reader := bufio.NewReader(f)
 	for {
 		line, err := reader.ReadString('\n')
 		if len(line) > 0 {
+			offset += int64(len(line))
 			if _, werr := io.WriteString(w, line); werr != nil {
 				return werr
 			}
 		}
-		if err != nil {
-			if err != io.EOF {
+		if err == nil {
+			continue
+		}
+		if err != io.EOF {
+			return err
+		}
+		if info, serr := f.Stat(); serr == nil && info.Size() < offset {
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
-			time.Sleep(500 * time.Millisecond)
+			reader.Reset(f)
+			offset = 0
+			continue
 		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
