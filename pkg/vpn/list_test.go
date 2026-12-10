@@ -50,3 +50,20 @@ func TestParseVpnList(t *testing.T) {
 		assert.NotEqual(t, "Korea Republic of", s.CountryLong, "CountryLong should be aliased to South Korea")
 	}
 }
+
+// TestParseVpnListBareQuotes parses a row whose unquoted Message field contains bare quotes.
+func TestParseVpnListBareQuotes(t *testing.T) {
+	dat := []byte("*vpn_servers\r\n" +
+		"#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64\r\n" +
+		"public-vpn-1,1.2.3.4,100,10,1000,Japan,JP,1,1,1,1,2weeks,Op,Hello,YQ==\r\n" +
+		"2i6,103.152.178.63,1409289,21,32856872,Japan,JP,142,1,1,1,2weeks,DNC,We recommend connectiong using \"vpngate.dnc.ne.jp\",YQ==\r\n" +
+		"*\r\n")
+
+	servers, err := parseVpnList(dat)
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.Equal(t, len(*servers), 2)
+	assert.Equal(t, (*servers)[1].IPAddr, "103.152.178.63")
+	assert.Equal(t, (*servers)[1].OpenVpnConfigData, "YQ==")
+}

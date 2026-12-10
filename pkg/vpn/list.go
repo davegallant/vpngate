@@ -3,6 +3,7 @@ package vpn
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"fmt"
 	"io"
 	"net"
@@ -52,7 +53,16 @@ func parseVpnList(serverList []byte) (*[]Server, error) {
 	serverList = bytes.TrimSuffix(serverList, []byte("*\r\n"))
 	serverList = bytes.ReplaceAll(serverList, []byte(`\"`), []byte{})
 
-	if err := csvutil.Unmarshal(serverList, &servers); err != nil {
+	// Operator messages sometimes contain unescaped quotes in unquoted
+	// fields, which a strict CSV reader rejects.
+	r := csv.NewReader(bytes.NewReader(serverList))
+	r.LazyQuotes = true
+
+	dec, err := csvutil.NewDecoder(r)
+	if err != nil {
+		return nil, fmt.Errorf("unable to parse CSV: %w", err)
+	}
+	if err := dec.Decode(&servers); err != nil {
 		return nil, fmt.Errorf("unable to parse CSV: %w", err)
 	}
 
