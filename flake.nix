@@ -22,7 +22,7 @@
         pkgs.buildGo126Module {
           name = "vpngate";
           src = ./.;
-          vendorHash = "sha256-XNSnMWcM5AY7S7hFIsrIpqxZSKzISOpEbW8GzOu5tDA=";
+          vendorHash = "sha256-9L/8/D0GNpN+MHVSHTzFAcXN+2t6w+E1n8zD9POiEfo=";
           env.CGO_ENABLED = 0;
           doCheck = false;
         };
