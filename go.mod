@@ -3,7 +3,7 @@ module github.com/davegallant/vpngate
 go 1.26.1
 
 require (
-	github.com/charmbracelet/huh v1.0.1
+	github.com/charmbracelet/huh/v2 v2.0.3
 	github.com/jszwec/csvutil v1.10.2
 	github.com/olekukonko/tablewriter v1.1.5
 	github.com/rs/zerolog v1.35.1
